@@ -29,11 +29,11 @@ jobs:
 
       - name: Use the newest Xcode (needs iOS 27.1 SDK or later)
         run: |
-          # Pick the newest Xcode that is not a beta (betas cannot upload to TestFlight)
+          # Pick the newest Xcode that is not a beta (skip betas and release candidates)
           BEST=""; BESTV=""
           for app in /Applications/Xcode*.app; do
             real=$(cd "$app" && pwd -P)
-            case "$real" in *[Bb]eta*) continue;; esac
+            case "$real" in *[Bb]eta*|*Release_Candidate*) continue;; esac
             v=$(defaults read "$real/Contents/Info" CFBundleShortVersionString 2>/dev/null) || continue
             echo "found $v  $real"
             if [ -z "$BESTV" ] || [ "$(printf '%s\n' "$BESTV" "$v" | sort -V | tail -1)" = "$v" ]; then BEST="$real"; BESTV="$v"; fi
