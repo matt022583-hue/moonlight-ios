@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   testflight:
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 60
     env:
       BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
@@ -29,8 +29,17 @@ jobs:
 
       - name: Use the newest Xcode (needs iOS 27.1 SDK or later)
         run: |
-          XCODE=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
-          sudo xcode-select -s "$XCODE"
+          # Pick the newest Xcode that is not a beta (betas cannot upload to TestFlight)
+          BEST=""; BESTV=""
+          for app in /Applications/Xcode*.app; do
+            real=$(cd "$app" && pwd -P)
+            case "$real" in *[Bb]eta*) continue;; esac
+            v=$(defaults read "$real/Contents/Info" CFBundleShortVersionString 2>/dev/null) || continue
+            echo "found $v  $real"
+            if [ -z "$BESTV" ] || [ "$(printf '%s\n' "$BESTV" "$v" | sort -V | tail -1)" = "$v" ]; then BEST="$real"; BESTV="$v"; fi
+          done
+          echo "Using Xcode $BESTV at $BEST"
+          sudo xcode-select -s "$BEST"
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos
           SDK=$(xcrun --sdk iphoneos --show-sdk-version)
