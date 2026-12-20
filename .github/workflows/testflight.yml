@@ -75,6 +75,32 @@ jobs:
             exit 1
           fi
 
+      - name: Check the API key with Apple
+        run: |
+          # Trim stray spaces/newlines that can sneak into pasted secrets
+          for v in ASC_KEY_ID ASC_ISSUER_ID TEAM_ID BUNDLE_ID; do
+            val=$(printf '%s' "${!v}" | tr -d ' \r\n\t')
+            echo "$v length: ${#val}"
+            echo "$v=$val" >> "$GITHUB_ENV"
+          done
+          KID=$(printf '%s' "$ASC_KEY_ID" | tr -d ' \r\n\t')
+          ISS=$(printf '%s' "$ASC_ISSUER_ID" | tr -d ' \r\n\t')
+          OLD=~/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          NEW=~/private_keys/AuthKey_${KID}.p8
+          [ "$OLD" != "$NEW" ] && mv "$OLD" "$NEW"
+          python3 -m pip install --quiet --break-system-packages pyjwt cryptography 2>/dev/null || python3 -m pip install --quiet pyjwt cryptography
+          python3 - "$NEW" "$KID" "$ISS" <<'PY'
+          import sys, time, jwt, urllib.request, urllib.error
+          path, kid, iss = sys.argv[1:]
+          tok = jwt.encode({"iss": iss, "iat": int(time.time()), "exp": int(time.time()) + 600, "aud": "appstoreconnect-v1"},
+                           open(path).read(), algorithm="ES256", headers={"kid": kid})
+          req = urllib.request.Request("https://api.appstoreconnect.apple.com/v1/apps?limit=1", headers={"Authorization": "Bearer " + tok})
+          try:
+              r = urllib.request.urlopen(req); print("Apple API check: HTTP", r.status, "- key, key ID and issuer ID match")
+          except urllib.error.HTTPError as e:
+              print("::error::Apple API check failed: HTTP", e.code, e.read().decode()[:300]); sys.exit(1)
+          PY
+
       - name: Archive
         run: |
           xcodebuild -project Moonlight.xcodeproj -scheme Moonlight \
