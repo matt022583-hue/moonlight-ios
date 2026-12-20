@@ -39,7 +39,14 @@ jobs:
             if [ -z "$BESTV" ] || [ "$(printf '%s\n' "$BESTV" "$v" | sort -V | tail -1)" = "$v" ]; then BEST="$real"; BESTV="$v"; fi
           done
           echo "Using Xcode $BESTV at $BEST"
-          sudo xcode-select -s "$BEST"
+          # The project hardcodes /Applications/Xcode.app in its header search paths,
+          # so point that path at the chosen Xcode too (otherwise two toolchains clash).
+          ls -ld /Applications/Xcode.app || true
+          if [ "$(cd /Applications/Xcode.app 2>/dev/null && pwd -P)" != "$BEST" ]; then
+            sudo rm -rf /Applications/Xcode.app
+            sudo ln -s "$BEST" /Applications/Xcode.app
+          fi
+          sudo xcode-select -s /Applications/Xcode.app
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos
           SDK=$(xcrun --sdk iphoneos --show-sdk-version)
