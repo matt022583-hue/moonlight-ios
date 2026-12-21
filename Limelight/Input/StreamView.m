@@ -46,6 +46,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     NSTimer* interactionTimer;
     BOOL hasUserInteracted;
     
+    // Left button state for AssistiveTouch clicks that we turn into mouse clicks
+    BOOL assistiveTouchButtonDown;
+    
     NSDictionary<NSString *, NSNumber *> *dictCodes;
 }
 
@@ -371,6 +374,59 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
 #endif
 
+#if !TARGET_OS_TV
+// On iPhone, a mouse only works through AssistiveTouch, which also turns every
+// click and drag into a synthesized finger touch at its own pointer. GCMouse
+// already moves the host cursor, so passing those touches on to the touch
+// handler makes the host cursor move twice and jump around. While a mouse is
+// connected on iPhone, don't use one and two finger touches to move the cursor:
+// if GCMouse delivers the mouse buttons, drop the touches entirely, otherwise
+// use them only as left clicks at the current cursor position.
+// Returns YES if the touches were consumed here.
+- (BOOL)handleAssistiveTouchMouseTouches:(NSSet *)touches withEvent:(UIEvent *)event phase:(UITouchPhase)phase {
+    if (@available(iOS 14.0, *)) {
+        if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone ||
+            [GCMouse current] == nil) {
+            return NO;
+        }
+        
+        for (UITouch* touch in touches) {
+            if (touch.type != UITouchTypeDirect) {
+                return NO;
+            }
+        }
+        
+        // Keep the three finger gesture that opens the keyboard
+        if ([[event allTouches] count] >= 3) {
+            return NO;
+        }
+        
+        if ([controllerSupport hasReceivedMouseButtonEvents]) {
+            if (assistiveTouchButtonDown) {
+                assistiveTouchButtonDown = NO;
+                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+            }
+            return YES;
+        }
+        
+        if (phase == UITouchPhaseBegan) {
+            if (!assistiveTouchButtonDown) {
+                assistiveTouchButtonDown = YES;
+                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+            }
+        }
+        else if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) {
+            if (assistiveTouchButtonDown) {
+                assistiveTouchButtonDown = NO;
+                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+            }
+        }
+        return YES;
+    }
+    return NO;
+}
+#endif
+
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     if ([self handleMouseButtonEvent:BUTTON_ACTION_PRESS
                           forTouches:touches
@@ -378,6 +434,13 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         // If it's a mouse event, we're done
         return;
     }
+    
+#if !TARGET_OS_TV
+    if ([self handleAssistiveTouchMouseTouches:touches withEvent:event phase:UITouchPhaseBegan]) {
+        [self startInteractionTimer];
+        return;
+    }
+#endif
     
     Log(LOG_D, @"Touch down");
     
@@ -600,6 +663,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     
     hasUserInteracted = YES;
     
+#if !TARGET_OS_TV
+    if ([self handleAssistiveTouchMouseTouches:touches withEvent:event phase:UITouchPhaseMoved]) {
+        return;
+    }
+#endif
+    
     if (![onScreenControls handleTouchMovedEvent:touches]) {
         [touchHandler touchesMoved:touches withEvent:event];
     }
@@ -656,6 +725,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     hasUserInteracted = YES;
     
 #if !TARGET_OS_TV
+    if ([self handleAssistiveTouchMouseTouches:touches withEvent:event phase:UITouchPhaseEnded]) {
+        return;
+    }
+#endif
+    
+#if !TARGET_OS_TV
     if (@available(iOS 13.4, *)) {
         for (UITouch* touch in touches) {
             if (touch.type == UITouchTypePencil) {
@@ -673,6 +748,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+#if !TARGET_OS_TV
+    if (assistiveTouchButtonDown) {
+        assistiveTouchButtonDown = NO;
+        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+    }
+#endif
     // Release any on-screen controls held by these touches, so they don't
     // keep a stick deflected (or get re-applied when the controls are laid
     // out again) after the system cancels the touches
