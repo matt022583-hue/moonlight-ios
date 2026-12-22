@@ -1,0 +1,14 @@
+{
+  "expo": {
+    "name": "Moonlight Duo MC",
+    "slug": "moonlight-duo",
+    "version": "9.0.2",
+    "ios": {
+      "bundleIdentifier": "com.mattchow.moonlightduo",
+      "buildNumber": "20",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    }
+  }
+}

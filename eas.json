@@ -1,0 +1,18 @@
+{
+  "cli": {
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "production": {
+      "distribution": "store",
+      "autoIncrement": true,
+      "ios": {
+        "image": "latest",
+        "config": "testflight.yml"
+      }
+    }
+  },
+  "submit": {
+    "production": {}
+  }
+}

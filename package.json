@@ -1,0 +1,8 @@
+{
+  "name": "moonlight-duo",
+  "private": true,
+  "version": "9.0.2",
+  "dependencies": {
+    "expo": "*"
+  }
+}

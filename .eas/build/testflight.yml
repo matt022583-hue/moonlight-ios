@@ -1,0 +1,24 @@
+build:
+  name: Moonlight Duo (native Xcode project) for TestFlight
+  steps:
+    - eas/checkout
+    - eas/install_node_modules
+    - run:
+        name: Use the Xcode project root as the ios folder
+        command: ln -sfn . ios
+    - run:
+        name: Show Xcode and iOS SDK
+        command: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+    - eas/resolve_build_config
+    - eas/resolve_apple_team_id_from_credentials:
+        id: resolve_apple_team_id_from_credentials
+    - eas/configure_ios_credentials
+    - eas/configure_ios_version
+    - eas/generate_gymfile_from_template:
+        inputs:
+          scheme: Moonlight
+          credentials: ${ eas.job.secrets.buildCredentials }
+    - eas/run_fastlane
+    - eas/find_and_upload_build_artifacts
