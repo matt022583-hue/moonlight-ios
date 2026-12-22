@@ -2,5 +2,5 @@
 **/Moonlight.xcscmblueprint
 **/xcschemes/*.xcscheme
 .DS_Store
-Build
+/Build
 DerivedData
