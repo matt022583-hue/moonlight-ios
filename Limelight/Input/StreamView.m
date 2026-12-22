@@ -6,6 +6,8 @@
 //  Copyright (c) 2014 Moonlight Stream. All rights reserved.
 //
 
+#import <objc/message.h>
+#import <objc/runtime.h>
 #import "StreamView.h"
 #include <Limelight.h>
 #import <AVFoundation/AVFoundation.h>
@@ -17,6 +19,73 @@
 #import "KeyboardInputField.h"
 
 static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
+
+#if !TARGET_OS_TV
+// How the mouse moves the host cursor on iPhone
+typedef NS_ENUM(NSInteger, PhoneMouseMode) {
+    PhoneMouseModeAuto,     // Follow the system pointer if iOS tells us where it is
+    PhoneMouseModeAbsolute, // Always follow the system pointer
+    PhoneMouseModeRelative, // Always use the raw mouse movement
+    PhoneMouseModeCount
+};
+static NSString* const PhoneMouseModeKey = @"phoneMouseMode";
+
+// UIKit leaves the drivers of a UIPointerInteraction detached from its view on
+// iPhone, so AssistiveTouch's pointer is never hidden and we're never told its
+// position. Attach them like UIKit does on iPad. This relies on undocumented
+// parts of UIKit, so check that each one exists and do nothing if it doesn't.
+static NSUInteger attachPointerDrivers(UIPointerInteraction* interaction) API_AVAILABLE(ios(13.4)) {
+    NSUInteger attached = 0;
+    @try {
+        id drivers = nil;
+        SEL driversSelector = NSSelectorFromString(@"drivers");
+        if ([interaction respondsToSelector:driversSelector]) {
+            drivers = ((id (*)(id, SEL))objc_msgSend)(interaction, driversSelector);
+        }
+        else {
+            Ivar ivar = class_getInstanceVariable([UIPointerInteraction class], "_drivers");
+            if (ivar != NULL) {
+                drivers = object_getIvar(interaction, ivar);
+            }
+        }
+        if (![drivers conformsToProtocol:@protocol(NSFastEnumeration)]) {
+            return 0;
+        }
+        
+        UIView* target = interaction.enabled ? interaction.view : nil;
+        for (id driver in drivers) {
+            if ([driver respondsToSelector:@selector(setView:)] && [driver respondsToSelector:@selector(view)]) {
+                id currentView = ((id (*)(id, SEL))objc_msgSend)(driver, @selector(view));
+                if (currentView != target) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(driver, @selector(setView:), target);
+                }
+                attached++;
+            }
+        }
+    } @catch (NSException* e) {
+        Log(LOG_W, @"Unable to attach pointer drivers: %@", e);
+    }
+    return attached;
+}
+
+static void installPhonePointerSupport(void) API_AVAILABLE(ios(13.4)) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // UIKit detaches the drivers again whenever it runs this, so attach them after it
+        SEL selector = NSSelectorFromString(@"_updateInteractionIsEnabled");
+        Method method = class_getInstanceMethod([UIPointerInteraction class], selector);
+        if (method == NULL || method_getNumberOfArguments(method) != 2) {
+            Log(LOG_W, @"UIPointerInteraction can't be enabled on this iOS version");
+            return;
+        }
+        void (*original)(id, SEL) = (void (*)(id, SEL))method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^(UIPointerInteraction* interaction) {
+            original(interaction, selector);
+            attachPointerDrivers(interaction);
+        }));
+    });
+}
+#endif
 
 @implementation StreamView {
     OnScreenControls* onScreenControls;
@@ -48,6 +117,17 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     
     // Left button state for AssistiveTouch clicks that we turn into mouse clicks
     BOOL assistiveTouchButtonDown;
+    
+#if !TARGET_OS_TV
+    // iPhone mouse support
+    UIPointerInteraction* phonePointerInteraction API_AVAILABLE(ios(13.4));
+    PhoneMouseMode phoneMouseMode;
+    BOOL phonePointerSeen;
+    NSUInteger phonePointerCount, phoneHideCount, phoneTouchCount, phoneIndirectCount, phoneDriverCount;
+    UIButton* mouseStatusButton;
+    NSTimer* mouseStatusTimer;
+    BOOL mouseStatusDismissed;
+#endif
     
     NSDictionary<NSString *, NSNumber *> *dictCodes;
 }
@@ -104,7 +184,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     // mice correctly, but UIKit does. We will register for both and ignore UIKit
     // events if a GCMouse is connected.
     if (@available(iOS 13.4, *)) {
-        [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
+        if ([self isPhone]) {
+            [self setupPhoneMouse];
+        }
+        else {
+            [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
+        }
         
         UIPanGestureRecognizer *discreteMouseWheelRecognizer = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(mouseWheelMovedDiscrete:)];
         discreteMouseWheelRecognizer.maximumNumberOfTouches = 0;
@@ -375,55 +460,187 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 #endif
 
 #if !TARGET_OS_TV
-// On iPhone, a mouse only works through AssistiveTouch, which also turns every
-// click and drag into a synthesized finger touch at its own pointer. GCMouse
-// already moves the host cursor, so passing those touches on to the touch
-// handler makes the host cursor move twice and jump around. While a mouse is
-// connected on iPhone, don't use one and two finger touches to move the cursor:
-// if GCMouse delivers the mouse buttons, drop the touches entirely, otherwise
-// use them only as left clicks at the current cursor position.
-// Returns YES if the touches were consumed here.
-- (BOOL)handleAssistiveTouchMouseTouches:(NSSet *)touches withEvent:(UIEvent *)event phase:(UITouchPhase)phase {
+- (BOOL)isPhone {
+    return [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+}
+
+// Whether GCMouse handles the mouse movement. On iPhone, [GCMouse current] can be
+// nil even though a mouse in [GCMouse mice] is delivering events to our handlers.
+- (BOOL)hasGCMouse {
     if (@available(iOS 14.0, *)) {
-        if ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone ||
-            [GCMouse current] == nil) {
-            return NO;
-        }
-        
-        for (UITouch* touch in touches) {
-            if (touch.type != UITouchTypeDirect) {
-                return NO;
-            }
-        }
-        
-        // Keep the three finger gesture that opens the keyboard
-        if ([[event allTouches] count] >= 3) {
-            return NO;
-        }
-        
-        if ([controllerSupport hasReceivedMouseButtonEvents]) {
-            if (assistiveTouchButtonDown) {
-                assistiveTouchButtonDown = NO;
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
-            }
-            return YES;
-        }
-        
-        if (phase == UITouchPhaseBegan) {
-            if (!assistiveTouchButtonDown) {
-                assistiveTouchButtonDown = YES;
-                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
-            }
-        }
-        else if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) {
-            if (assistiveTouchButtonDown) {
-                assistiveTouchButtonDown = NO;
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
-            }
-        }
-        return YES;
+        return [self isPhone] ? [GCMouse mice].count > 0 : [GCMouse current] != nil;
     }
     return NO;
+}
+
+- (BOOL)isPhoneMouseConnected {
+    return [self isPhone] && (phonePointerSeen || [self hasGCMouse]);
+}
+
+// Whether the host cursor follows the position of the system pointer on iPhone
+- (BOOL)followsPhonePointer {
+    if (![self isPhoneMouseConnected]) {
+        return NO;
+    }
+    return phoneMouseMode == PhoneMouseModeAbsolute ||
+        (phoneMouseMode == PhoneMouseModeAuto && phonePointerSeen);
+}
+
+- (void)setupPhoneMouse API_AVAILABLE(ios(13.4)) {
+    phoneMouseMode = [[NSUserDefaults standardUserDefaults] integerForKey:PhoneMouseModeKey];
+    if (phoneMouseMode < 0 || phoneMouseMode >= PhoneMouseModeCount) {
+        phoneMouseMode = PhoneMouseModeAuto;
+    }
+    
+    installPhonePointerSupport();
+    phonePointerInteraction = [[UIPointerInteraction alloc] initWithDelegate:self];
+    [self addInteraction:phonePointerInteraction];
+    phoneDriverCount = attachPointerDrivers(phonePointerInteraction);
+    
+    UIHoverGestureRecognizer* hoverRecognizer = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(phonePointerHovered:)];
+    [self addGestureRecognizer:hoverRecognizer];
+    
+    // Small status in the corner: tap to change the mouse mode, hold to dismiss
+    mouseStatusButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    mouseStatusButton.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
+    mouseStatusButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+    mouseStatusButton.layer.cornerRadius = 6;
+    mouseStatusButton.layer.zPosition = 1000;
+    mouseStatusButton.hidden = YES;
+    [mouseStatusButton addTarget:self action:@selector(mouseStatusTapped) forControlEvents:UIControlEventTouchUpInside];
+    [mouseStatusButton addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(mouseStatusHeld:)]];
+    [self addSubview:mouseStatusButton];
+    
+    __weak StreamView* weakSelf = self;
+    mouseStatusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer* timer) {
+        StreamView* strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            [timer invalidate];
+            return;
+        }
+        [strongSelf updateMouseStatus];
+    }];
+}
+
+- (void)updateMouseStatus {
+    controllerSupport.pointerDrivenByUIKit = [self followsPhonePointer];
+    
+    if (@available(iOS 13.4, *)) {
+        phoneDriverCount = attachPointerDrivers(phonePointerInteraction);
+    }
+    
+    BOOL visible = !mouseStatusDismissed && [self isPhoneMouseConnected];
+    mouseStatusButton.hidden = !visible;
+    if (!visible) {
+        return;
+    }
+    
+    NSUInteger mice = 0;
+    if (@available(iOS 14.0, *)) {
+        mice = [GCMouse mice].count;
+    }
+    NSString* mode = @[@"Auto", @"Follow", @"Raw"][phoneMouseMode];
+    NSString* title = [NSString stringWithFormat:@"%@>%@  G%lu M%lu B%lu  P%lu H%lu D%lu  T%lu I%lu", mode,
+                       [self followsPhonePointer] ? @"Follow" : @"Raw",
+                       (unsigned long)mice, (unsigned long)controllerSupport.mouseMoveCount, (unsigned long)controllerSupport.mouseButtonCount,
+                       (unsigned long)phonePointerCount, (unsigned long)phoneHideCount, (unsigned long)phoneDriverCount,
+                       (unsigned long)phoneTouchCount, (unsigned long)phoneIndirectCount];
+    [mouseStatusButton setTitle:title forState:UIControlStateNormal];
+    CGSize size = [mouseStatusButton.titleLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, 20)];
+    mouseStatusButton.frame = CGRectMake((self.bounds.size.width - size.width - 16) / 2, 4, size.width + 16, 22);
+}
+
+- (void)mouseStatusTapped {
+    phoneMouseMode = (phoneMouseMode + 1) % PhoneMouseModeCount;
+    [[NSUserDefaults standardUserDefaults] setInteger:phoneMouseMode forKey:PhoneMouseModeKey];
+    [self updateMouseStatus];
+}
+
+- (void)mouseStatusHeld:(UILongPressGestureRecognizer*)gesture {
+    mouseStatusDismissed = YES;
+    mouseStatusButton.hidden = YES;
+}
+
+- (void)phonePointerHovered:(UIHoverGestureRecognizer*)gesture API_AVAILABLE(ios(13.0)) {
+    if (gesture.state == UIGestureRecognizerStateBegan || gesture.state == UIGestureRecognizerStateChanged) {
+        [self phonePointerMoved:[gesture locationInView:self]];
+    }
+}
+
+- (void)phonePointerMoved:(CGPoint)location {
+    phonePointerCount++;
+    phonePointerSeen = YES;
+    
+    BOOL follow = [self followsPhonePointer];
+    controllerSupport.pointerDrivenByUIKit = follow;
+    
+    // Drags are handled by the touches
+    if (follow && !assistiveTouchButtonDown && lastMouseButtonMask == 0) {
+        [self updateCursorLocation:location isMouse:YES];
+    }
+}
+
+- (void)releaseAssistiveTouchButton {
+    if (assistiveTouchButtonDown) {
+        assistiveTouchButtonDown = NO;
+        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+    }
+}
+
+// On iPhone, a mouse only works through AssistiveTouch, which turns clicks and
+// drags into synthesized finger touches at its own pointer. The regular touch
+// handlers would move the cursor in addition to the mouse, so while a mouse is
+// connected, turn these touches into plain left clicks and drags instead.
+// Returns YES if the touches were consumed here.
+- (BOOL)handleAssistiveTouchMouseTouches:(NSSet *)touches withEvent:(UIEvent *)event phase:(UITouchPhase)phase {
+    if (![self isPhoneMouseConnected]) {
+        return NO;
+    }
+    
+    for (UITouch* touch in touches) {
+        if (touch.type != UITouchTypeDirect) {
+            return NO;
+        }
+    }
+    
+    // Keep the three finger gesture that opens the keyboard
+    if ([[event allTouches] count] >= 3) {
+        [self releaseAssistiveTouchButton];
+        return NO;
+    }
+    
+    if (phase == UITouchPhaseBegan) {
+        phoneTouchCount++;
+    }
+    
+    BOOL follow = [self followsPhonePointer];
+    
+    // GCMouse sends this click, or AssistiveTouch made this touch from another button
+    if ((!follow && [controllerSupport hasReceivedMouseButtonEvents]) ||
+        [controllerSupport isNonPrimaryMouseButtonActive]) {
+        [self releaseAssistiveTouchButton];
+        return YES;
+    }
+    
+    CGPoint location = [[touches anyObject] locationInView:self];
+    if (phase == UITouchPhaseBegan) {
+        if (!assistiveTouchButtonDown) {
+            if (follow) {
+                [self updateCursorLocation:location isMouse:NO];
+            }
+            assistiveTouchButtonDown = YES;
+            LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+        }
+    }
+    else if (phase == UITouchPhaseMoved) {
+        if (follow && assistiveTouchButtonDown && [[event allTouches] count] == 1) {
+            [self updateCursorLocation:location isMouse:NO];
+        }
+    }
+    else {
+        [self releaseAssistiveTouchButton];
+    }
+    return YES;
 }
 #endif
 
@@ -568,16 +785,20 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     if (@available(iOS 13.4, *)) {
         UITouch* touch = [touches anyObject];
         if (touch.type == UITouchTypeIndirectPointer) {
-            if (@available(iOS 14.0, *)) {
-                // iPhone only supports mice through AssistiveTouch, which doesn't always
-                // give us the mouse buttons through GCMouse. Use these button events until
-                // GCMouse delivers one, so each click isn't sent to the host twice.
-                if ([GCMouse current] != nil &&
-                    ([UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPhone ||
-                     [controllerSupport hasReceivedMouseButtonEvents])) {
-                    // We'll handle this with GCMouse. Do nothing here.
-                    return YES;
-                }
+            // iPhone only supports mice through AssistiveTouch, which doesn't always
+            // give us the mouse buttons through GCMouse. Use these button events until
+            // GCMouse delivers one, so each click isn't sent to the host twice.
+            BOOL follow = [self followsPhonePointer];
+            if (buttonAction == BUTTON_ACTION_PRESS) {
+                phoneIndirectCount++;
+            }
+            if (!follow && [self hasGCMouse] &&
+                (![self isPhone] || [controllerSupport hasReceivedMouseButtonEvents])) {
+                // We'll handle this with GCMouse. Do nothing here.
+                return YES;
+            }
+            if (follow && buttonAction == BUTTON_ACTION_PRESS) {
+                [self updateCursorLocation:[touch locationInView:self] isMouse:NO];
             }
             
             UIEventButtonMask normalizedButtonMask;
@@ -615,6 +836,11 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                         break;
                 }
                 
+                // GCMouse still sends the other buttons while we follow the pointer
+                if (follow && i != BUTTON_LEFT && [controllerSupport hasReceivedMouseButtonEvents]) {
+                    continue;
+                }
+                
                 if (changedButtons & buttonFlag) {
                     LiSendMouseButtonEvent(buttonAction, i);
                 }
@@ -642,11 +868,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         
         UITouch *touch = [touches anyObject];
         if (touch.type == UITouchTypeIndirectPointer) {
-            if (@available(iOS 14.0, *)) {
-                if ([GCMouse current] != nil) {
-                    // We'll handle this with GCMouse. Do nothing here.
-                    return;
-                }
+            if ([self hasGCMouse] && ![self followsPhonePointer]) {
+                // We'll handle this with GCMouse. Do nothing here.
+                return;
             }
             
             // We must handle this event to properly support
@@ -749,10 +973,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
 #if !TARGET_OS_TV
-    if (assistiveTouchButtonDown) {
-        assistiveTouchButtonDown = NO;
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
-    }
+    [self releaseAssistiveTouchButton];
 #endif
     // Release any on-screen controls held by these touches, so they don't
     // keep a stick deflected (or get re-applied when the controls are laid
@@ -800,16 +1021,15 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 - (UIPointerRegion *)pointerInteraction:(UIPointerInteraction *)interaction
                        regionForRequest:(UIPointerRegionRequest *)request
                           defaultRegion:(UIPointerRegion *)defaultRegion API_AVAILABLE(ios(13.4)) {
-    if (@available(iOS 14.0, *)) {
-        if ([GCMouse current] != nil) {
-            // We'll handle this with GCMouse. On iPhone, the system pointer comes from
-            // AssistiveTouch, so keep it hidden over the stream (see styleForRegion)
-            // instead of showing it in addition to the host's cursor.
-            if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
-                return [UIPointerRegion regionWithRect:self.bounds identifier:nil];
-            }
-            return nil;
-        }
+    if ([self isPhone]) {
+        // Cover the whole stream so the system pointer is hidden everywhere on it
+        [self phonePointerMoved:request.location];
+        return [UIPointerRegion regionWithRect:self.bounds identifier:nil];
+    }
+    
+    if ([self hasGCMouse]) {
+        // We'll handle this with GCMouse
+        return nil;
     }
     
     // The video is centered in our bounds (see layoutSubviews)
@@ -829,6 +1049,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
 - (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)interaction styleForRegion:(UIPointerRegion *)region  API_AVAILABLE(ios(13.4)) {
     // Always hide the mouse cursor over our stream view
+    phoneHideCount++;
     return [UIPointerStyle hiddenPointerStyle];
 }
 

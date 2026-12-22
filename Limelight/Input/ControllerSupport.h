@@ -53,4 +53,16 @@
 // Whether GCMouse has delivered mouse button events since a mouse was last disconnected
 -(BOOL) hasReceivedMouseButtonEvents;
 
+// Set on iPhone while UIKit positions the host cursor and delivers left clicks,
+// so that GCMouse doesn't move the cursor or click a second time
+@property (nonatomic) BOOL pointerDrivenByUIKit;
+
+// Whether a button other than the left one is (or was just) held. AssistiveTouch
+// may turn those into synthesized touches too, which must not become left clicks.
+-(BOOL) isNonPrimaryMouseButtonActive;
+
+// Event counters for the on-screen mouse status
+@property (nonatomic, readonly) NSUInteger mouseMoveCount;
+@property (nonatomic, readonly) NSUInteger mouseButtonCount;
+
 @end

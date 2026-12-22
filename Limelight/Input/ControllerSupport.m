@@ -16,6 +16,7 @@
 
 @import GameController;
 @import AudioToolbox;
+@import QuartzCore;
 
 static const double MOUSE_SPEED_DIVISOR = 1.25;
 
@@ -32,6 +33,8 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     id<ControllerSupportDelegate> _delegate;
     
     BOOL _receivedMouseButtonEvents;
+    int _nonPrimaryButtonsDown;
+    CFTimeInterval _nonPrimaryButtonReleaseTime;
     float accumulatedDeltaX;
     float accumulatedDeltaY;
     float accumulatedScrollX;
@@ -849,6 +852,11 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) registerMouseCallbacks:(GCMouse*) mouse API_AVAILABLE(ios(14.0)) {
     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
+        self->_mouseMoveCount++;
+        if (self.pointerDrivenByUIKit) {
+            return;
+        }
+        
         self->accumulatedDeltaX += deltaX / MOUSE_SPEED_DIVISOR;
         self->accumulatedDeltaY += -deltaY / MOUSE_SPEED_DIVISOR;
         
@@ -865,14 +873,20 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     
     mouse.mouseInput.leftButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
         self->_receivedMouseButtonEvents = YES;
+        self->_mouseButtonCount++;
+        if (self.pointerDrivenByUIKit) {
+            return;
+        }
         LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, BUTTON_LEFT);
     };
     mouse.mouseInput.middleButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
         self->_receivedMouseButtonEvents = YES;
+        [self nonPrimaryMouseButtonChanged:pressed];
         LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, BUTTON_MIDDLE);
     };
     mouse.mouseInput.rightButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
         self->_receivedMouseButtonEvents = YES;
+        [self nonPrimaryMouseButtonChanged:pressed];
         LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
     };
     
@@ -880,12 +894,14 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         if (mouse.mouseInput.auxiliaryButtons.count >= 1) {
             mouse.mouseInput.auxiliaryButtons[0].pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
                 self->_receivedMouseButtonEvents = YES;
+                [self nonPrimaryMouseButtonChanged:pressed];
                 LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, BUTTON_X1);
             };
         }
         if (mouse.mouseInput.auxiliaryButtons.count >= 2) {
             mouse.mouseInput.auxiliaryButtons[1].pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
                 self->_receivedMouseButtonEvents = YES;
+                [self nonPrimaryMouseButtonChanged:pressed];
                 LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, BUTTON_X2);
             };
         }
@@ -1074,6 +1090,23 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     return mask;
 }
 
+-(void) nonPrimaryMouseButtonChanged:(BOOL)pressed
+{
+    _mouseButtonCount++;
+    if (pressed) {
+        _nonPrimaryButtonsDown++;
+    }
+    else {
+        _nonPrimaryButtonsDown = MAX(0, _nonPrimaryButtonsDown - 1);
+        _nonPrimaryButtonReleaseTime = CACurrentMediaTime();
+    }
+}
+
+-(BOOL) isNonPrimaryMouseButtonActive
+{
+    return _nonPrimaryButtonsDown > 0 || CACurrentMediaTime() - _nonPrimaryButtonReleaseTime < 0.25;
+}
+
 -(BOOL) hasReceivedMouseButtonEvents
 {
     return _receivedMouseButtonEvents;
@@ -1211,6 +1244,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             // Unregister for mouse events
             [self unregisterMouseCallbacks: mouse];
             self->_receivedMouseButtonEvents = NO;
+            self->_nonPrimaryButtonsDown = 0;
 
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
